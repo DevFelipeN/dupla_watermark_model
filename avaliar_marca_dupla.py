@@ -5,11 +5,15 @@ avaliar_marca_dupla.py
 Avalia a MARCA DUPLA da versão 4: robusta v3 (origem) + semi-frágil treinada
 com o train_fragil.py (integridade), lidas da mesma imagem.
 
-Protocolo (como quem verifica faria, sem guardar a imagem original):
-    1. lê a marca robusta -> mensagem de origem (30 bits);
-    2. calcula a mensagem semi-frágil esperada = robusta lida XOR chave;
-    3. lê a marca semi-frágil e mede a CONCORDÂNCIA com a esperada;
-    4. concordância < --limiar  ->  imagem ALTERADA (deepfake).
+Protocolo (forma oficial desde 18/11/2026): cada imagem recebe 60 bits
+sorteados; os 30 primeiros vão para a robusta e os 30 últimos para a
+semi-frágil (independentes). Quem verifica tem os 60 bits:
+    1. lê a marca robusta e compara com os 30 primeiros (origem: Bit Accuracy);
+    2. lê a marca semi-frágil e mede a CONCORDÂNCIA com os 30 últimos;
+    3. concordância < --limiar  ->  imagem ALTERADA (deepfake).
+Assim um bit errado da robusta não conta contra a semi-frágil.
+Com --esquema_xor, o protocolo antigo: semi-frágil esperada = robusta lida
+XOR chave (só para reproduzir os resultados anteriores).
 
 Nos ataques benignos a imagem não deveria ser marcada como alterada (falso
 positivo); nos deepfakes, deveria (detecção). Nenhum deepfake foi usado no
@@ -27,6 +31,13 @@ Saídas em --output:
     results_per_image.csv       uma linha por imagem e ataque
     qualidade.csv               original x dupla e original x só robusta
     exemplo.png                 original | só robusta | dupla | diferença da semi-frágil x20
+
+Semi-frágil sozinha (checkpoint treinado com train_fragil.py --sem_robusta,
+detectado automaticamente): a imagem recebe só a semi-frágil, todas com a
+MESMA mensagem (= a chave, marca_fragil.chave_fragil), e a concordância é a
+semi-frágil lida x essa mensagem. Com --mensagem_por_imagem, cada imagem tem
+30 bits sorteados (os 30 da semi-frágil dos 60). As colunas da robusta ficam vazias (NaN) e
+o controle "sem_semifragil" passa a ser a imagem sem nenhuma marca.
 
 Ambiente: watermark-v8.
 
@@ -106,9 +117,12 @@ def find_images(root):
 
 
 def limit_by_gender(paths, limit):
-    """N imagens, metade de cada gênero (igual ao --limit do evaluate.py)."""
+    """N imagens, metade de cada gênero (igual ao --limit do evaluate.py).
+    Pasta sem subpastas female/ e male/ (ex.: LFW): as N primeiras em ordem alfabética."""
     female = [p for p in paths if os.path.basename(os.path.dirname(p)) == "female"]
     male = [p for p in paths if os.path.basename(os.path.dirname(p)) == "male"]
+    if not female and not male:
+        return sorted(paths)[:limit]
     n_male = limit // 2
     return sorted(female[:limit - n_male] + male[:n_male])
 
@@ -141,14 +155,20 @@ def main():
     parser.add_argument("--celeba_val_dir", default="Dataset/celeba_hq/val")
     parser.add_argument("--output", default="results/marca_dupla")
     parser.add_argument("--num_images", type=int, default=200)
-    parser.add_argument("--limiar", type=float, default=0.8,
-                        help="Concordância da semi-frágil abaixo disso = imagem alterada")
+    parser.add_argument("--limiar", type=float, default=0.75,
+                        help="Concordância da semi-frágil abaixo disso = imagem alterada (0,75 = pelo menos 23 de 30 bits)")
     parser.add_argument("--alpha", type=float, default=None, help="Alpha da semi-frágil (padrão: o do checkpoint)")
     parser.add_argument("--sem_deepfakes", action="store_true", help="Só os 16 ataques (rápido)")
     parser.add_argument("--deepfakes", default=",".join(DEEPFAKES), help="Deepfakes a rodar, separados por vírgula")
     parser.add_argument("--pontos", default="pontos_scrfd/val.npz",
                         help="Pontos do SCRFD das imagens (preparar_pontos_scrfd.py); usados quando o checkpoint "
                              "da semi-frágil foi treinado com a elipse pelo SCRFD")
+    parser.add_argument("--mensagem_por_imagem", action="store_true",
+                        help="Semi-frágil sozinha: uma mensagem diferente por imagem (como se guardada num banco de dados), "
+                             "em vez da mesma para todas")
+    parser.add_argument("--esquema_xor", action="store_true",
+                        help="Protocolo antigo: semi-frágil = robusta XOR chave e a esperada vem da robusta lida "
+                             "(só para reproduzir resultados anteriores; o padrão são 60 bits independentes)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -179,7 +199,13 @@ def main():
         molde = np.array(ck_f["molde"], dtype=np.float32)
     piso = ck_f.get("mask_floor", 0.0)
     chave = chave_fragil(num_bits).to(device)
-    print(f"Robusta: {robusta_path} (alpha {emb_r.alpha}) | semi-frágil: {args.fragil} (alpha {emb_f.alpha}, piso {piso}, elipse {elipse})")
+    sozinha = bool(ck_f.get("sem_robusta", False))
+    if sozinha:
+        print(f"SEMI-FRÁGIL SOZINHA: {args.fragil} (alpha {emb_f.alpha}, piso {piso}, elipse {elipse}) | "
+              f"sem robusta; {'mensagem diferente por imagem' if args.mensagem_por_imagem else 'mensagem única = chave'}")
+    else:
+        print(f"Robusta: {robusta_path} (alpha {emb_r.alpha}) | semi-frágil: {args.fragil} (alpha {emb_f.alpha}, piso {piso}, elipse {elipse}) | "
+              f"{'protocolo antigo (robusta XOR chave)' if args.esquema_xor else '60 bits (30 robusta + 30 semi-frágil)'}")
 
     def ler_robusta(x):
         with torch.no_grad():
@@ -220,9 +246,14 @@ def main():
         name = os.path.splitext(os.path.basename(path))[0]
         x = quantize(transform(Image.open(path).convert("RGB")).unsqueeze(0).to(device))
         m_r = torch.randint(0, 2, (1, num_bits), device=device).float()
-        m_f = mensagem_fragil(m_r, chave)
+        if sozinha and not args.mensagem_por_imagem:
+            m_f = chave.view(1, -1).clone()        # semi-frágil sozinha: a mesma mensagem para todas
+        elif args.esquema_xor:
+            m_f = mensagem_fragil(m_r, chave)      # protocolo antigo: robusta XOR chave
+        else:
+            m_f = torch.randint(0, 2, (1, num_bits), device=device).float()   # 30 últimos dos 60 bits
         with torch.no_grad():
-            x_r = quantize(watermark_embedding_tensor(x, m_r, emb_r)[0])
+            x_r = x if sozinha else quantize(watermark_embedding_tensor(x, m_r, emb_r)[0])
             if elipse in ("scrfd", "posicao"):
                 pts = pontos_do_lote([os.path.basename(path)], pontos_val, molde).to(device)
                 mascara = mascara_por_pontos(pts, torch.from_numpy(molde), IMAGE_SIZE, so_posicao=elipse == "posicao")[0]
@@ -235,7 +266,7 @@ def main():
             qualidade.append({
                 "imagem": name,
                 "PSNR": 10 * math.log10(255 ** 2 / max(np.mean((o - d) ** 2), 1e-10)),
-                "PSNR_so_robusta": 10 * math.log10(255 ** 2 / max(np.mean((o - r) ** 2), 1e-10)),
+                "PSNR_so_robusta": float("nan") if sozinha else 10 * math.log10(255 ** 2 / max(np.mean((o - r) ** 2), 1e-10)),
                 "SSIM": structural_similarity_index_measure(x, x_d).item(),
                 "LPIPS": lpips_metric(x * 2 - 1, x_d * 2 - 1).mean().item(),
             })
@@ -244,11 +275,16 @@ def main():
 
     def registrar(ataque, tipo, name, atacada):
         m_r, m_f = mensagens[name]
-        lida_r = ler_robusta(atacada)
         lida_f = ler_fragil(atacada)
-        esperada = mensagem_fragil(lida_r, chave)
+        if sozinha:
+            # sem robusta: quem verifica já conhece os bits da semi-frágil
+            esperada, ber = m_f, float("nan")
+        else:
+            lida_r = ler_robusta(atacada)
+            ber = (lida_r != m_r).float().mean().item()
+            # 60 bits: a semi-frágil é comparada com os próprios 30 bits; XOR: com a robusta lida XOR chave
+            esperada = mensagem_fragil(lida_r, chave) if args.esquema_xor else m_f
         concord = (lida_f == esperada).float().mean().item()
-        ber = (lida_r != m_r).float().mean().item()
 
         # qualidade: imagem ORIGINAL (sem marca) x atacada, como no evaluate.py
         x = originais[name]
@@ -328,7 +364,7 @@ def main():
     parametros.update({"diffae": "attribute=Young", "stargan": "attribute=Male", "hisd": "Eyeglasses=with",
                        "liveportrait": "20 motoras (mesmo gênero)", "blendface": "20 origens (mesmo gênero)",
                        "simswap": "20 origens (mesmo gênero)", "inswapper": "20 origens (mesmo gênero)",
-                       "sem_semifragil": "controle: só a robusta"})
+                       "sem_semifragil": "controle: sem marca" if sozinha else "controle: só a robusta"})
 
     def parametro(ataque):
         p = parametros.get(ataque, "-")
@@ -372,9 +408,14 @@ def main():
     print("=" * 100)
     print(q_media.round(4).to_string(index=False))
     print("\n" + "=" * 100)
-    print("RESULTADOS FINAIS — marca dupla")
-    print("Colunas até DISTS: marca robusta e qualidade (original x atacada), como no evaluate.py")
-    print("Semi-frágil Acc: bits da semi-frágil | Concordância: semi-frágil x esperada (robusta lida XOR chave)")
+    if sozinha:
+        print("RESULTADOS FINAIS — semi-frágil sozinha (sem robusta: colunas BER e Bit Accuracy vazias)")
+        print("Colunas PSNR a DISTS: qualidade (original x atacada), como no evaluate.py")
+        print("Concordância: semi-frágil lida x mensagem única (a chave)")
+    else:
+        print("RESULTADOS FINAIS — marca dupla")
+        print("Colunas até DISTS: marca robusta e qualidade (original x atacada), como no evaluate.py")
+        print("Semi-frágil Acc: bits da semi-frágil | Concordância: semi-frágil x esperada (robusta lida XOR chave)")
     print(f"Alterada: concordância < {args.limiar:.2f} (benignos = falso positivo; deepfakes = detecção)")
     print("=" * 100)
     print(tabulate(mostrar, headers="keys", tablefmt="grid", showindex=False))
@@ -382,7 +423,8 @@ def main():
     print(f"    falsos positivos (16 ataques benignos): {benignos['Alterada'].mean() * 100:.2f}%")
     if len(fakes):
         print(f"    deepfakes detectados:                   {fakes['Alterada'].mean() * 100:.2f}%")
-        print(f"    robusta nos deepfakes (bit acc):        {fakes['Bit Accuracy'].mean() * 100:.2f}%")
+        if not sozinha:
+            print(f"    robusta nos deepfakes (bit acc):        {fakes['Bit Accuracy'].mean() * 100:.2f}%")
         print(f"    AUC (concordância, deepfake x benigno): {auc(fakes['Concordancia'], benignos['Concordancia']):.4f}")
     print(f"\nTabela: {os.path.join(args.output, 'media_per_attack.csv')}")
 
