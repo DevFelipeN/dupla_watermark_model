@@ -38,6 +38,12 @@ independentemente. Na avaliação a semi-frágil é a robusta XOR uma chave
 (marca_fragil.chave_fragil): quem verifica lê a robusta, calcula a semi-frágil
 esperada e compara.
 
+Semi-frágil SOZINHA (--sem_robusta, para a ablação): a semi-frágil é inserida
+na imagem limpa, sem a robusta por baixo, e a perda que mantém a robusta
+legível sai. A robusta só é carregada para dar o tamanho da mensagem e os
+pesos iniciais (--init_from robusta). No treino a mensagem continua sorteada
+por imagem; na avaliação (avaliar_marca_dupla.py) ela é uma só, derivada da chave.
+
 Exemplo (a partir dos pesos da robusta v3, alpha 5, elipse pelo SCRFD):
     python train_fragil.py --dataset_path Dataset/celeba_hq/train \
         --output output_fragil/fragil_scrfd --num_epochs 20
@@ -152,22 +158,26 @@ def validar(val_images, val_nomes, geo_ctx, robusta, fragil, args, device):
             B = x.shape[0]
             m_r = torch.randint(0, 2, (B, nb), generator=g).float().to(device)
             m_f = torch.randint(0, 2, (B, nb), generator=g).float().to(device)
-            x_r = watermark_embedding_tensor(x, m_r, emb_r)[0]
+            x_r = x if args.sem_robusta else watermark_embedding_tensor(x, m_r, emb_r)[0]
             x_d, _ = inserir_fragil(x_r, m_f, emb_f, mascara, args.mask_floor)
             x_d = torch.round(x_d * 255) / 255   # como salvar em PNG
             add(prefixo + "PSNR (original x dupla)", psnr(x_d, x))
-            add(prefixo + "PSNR (só robusta x dupla)", psnr(x_d, x_r))
+            if not args.sem_robusta:
+                add(prefixo + "PSNR (só robusta x dupla)", psnr(x_d, x_r))
 
             for nome, (atk, kw) in {"sem ataque": ("none", {}), "JPEG 50": ("jpeg_test", {"quality": 50}),
                                     "resize 0,5": ("resize", {"scale": 0.5}), "blur": ("blur", {"sigma": 2.0})}.items():
                 a = attack_layer(x_d, attack=atk, **kw)[0].clamp(0, 1)
                 add(f"{prefixo}semi-frágil | {nome}", acuracia(ext_f(a), m_f))
-                add(f"{prefixo}robusta | {nome}", acuracia(ext_r(a), m_r))
-            add(f"{prefixo}semi-frágil | só robusta (sem semi-frágil)", acuracia(ext_f(x_r), m_f))
+                if not args.sem_robusta:
+                    add(f"{prefixo}robusta | {nome}", acuracia(ext_r(a), m_r))
+            sem = "imagem limpa (sem marca)" if args.sem_robusta else "só robusta (sem semi-frágil)"
+            add(f"{prefixo}semi-frágil | {sem}", acuracia(ext_f(x_r), m_f))
             for nome, fn in MANIPULACOES.items():
                 a = fn(x_d, mascara, outras, geo=geo).clamp(0, 1)
                 add(f"{prefixo}semi-frágil | {nome}", acuracia(ext_f(a), m_f))
-                add(f"{prefixo}robusta | {nome}", acuracia(ext_r(a), m_r))
+                if not args.sem_robusta:
+                    add(f"{prefixo}robusta | {nome}", acuracia(ext_r(a), m_r))
 
     random.setstate(rng_state[0]); torch.set_rng_state(rng_state[1]); torch.cuda.set_rng_state_all(rng_state[2])
     emb_f.train(); ext_f.train()
@@ -181,6 +191,8 @@ def main():
     parser.add_argument("--val_images", type=int, default=200)
     parser.add_argument("--output", required=True)
     parser.add_argument("--robust_checkpoint", default=ROBUSTA_PADRAO, help="Marca robusta (congelada)")
+    parser.add_argument("--sem_robusta", action="store_true",
+                        help="Semi-frágil sozinha: inserida na imagem limpa, sem a robusta por baixo (ablação)")
     parser.add_argument("--init_from", choices=["robusta", "zero"], default="robusta",
                         help="robusta = a semi-frágil começa com os pesos da robusta v3 (converge mais rápido); zero = pesos aleatórios")
     parser.add_argument("--resume", default=None, help="Checkpoint da semi-frágil para continuar o treino")
@@ -279,7 +291,11 @@ def main():
     else:
         molde = None
         print("Elipse fixa no centro")
-    print(f"Robusta (congelada): {args.robust_checkpoint} (alpha {emb_r.alpha})")
+    if args.sem_robusta:
+        print(f"SEMI-FRÁGIL SOZINHA: sem a robusta por baixo ({args.robust_checkpoint} só dá o tamanho da mensagem"
+              f"{' e os pesos iniciais' if args.init_from == 'robusta' and not args.resume else ''})")
+    else:
+        print(f"Robusta (congelada): {args.robust_checkpoint} (alpha {emb_r.alpha})")
     print(f"Semi-frágil: alpha {args.alpha} | piso fora do rosto {args.mask_floor} | "
           f"ataques benignos ({args.benign_attack_set}): {ATTACK_SETS[args.benign_attack_set]}")
     print(f"Manipulações de treino: {manipulacoes}")
@@ -338,8 +354,11 @@ def main():
             m_r = torch.randint(0, 2, (B, num_bits), device=device).float()
             m_f = torch.randint(0, 2, (B, num_bits), device=device).float()
 
-            with torch.no_grad():
-                x_r = watermark_embedding_tensor(x, m_r, emb_r)[0]
+            if args.sem_robusta:
+                x_r = x                     # semi-frágil sozinha: direto na imagem limpa
+            else:
+                with torch.no_grad():
+                    x_r = watermark_embedding_tensor(x, m_r, emb_r)[0]
             x_d, modificacao = inserir_fragil(x_r, m_f, emb_f, mascara, args.mask_floor)
 
             # 1) ataque benigno: a semi-frágil deve ler
@@ -357,13 +376,17 @@ def main():
             logits_m = ext_f(manipulada)
             loss_frag = incerteza(logits_m)
 
-            # 3) imagem sem a marca semi-frágil (só a robusta): a semi-frágil NÃO deve ler
+            # 3) imagem sem a marca semi-frágil (só a robusta; sozinha: a imagem limpa):
+            # a semi-frágil NÃO deve ler
             logits_n = ext_f(x_r)
             loss_sem = incerteza(logits_n)
 
             # 4) a robusta continua legível com a semi-frágil por cima (mesmo ataque benigno)
-            logits_r = ext_r(atacada)
-            loss_rob = bce(logits_r, m_r)
+            if args.sem_robusta:
+                logits_r, loss_rob = None, torch.zeros((), device=device)
+            else:
+                logits_r = ext_r(atacada)
+                loss_rob = bce(logits_r, m_r)
 
             # 5) qualidade: a semi-frágil deve mudar o mínimo a imagem que já tem a robusta
             loss_img = mse(x_d, x_r)
@@ -384,7 +407,7 @@ def main():
                 "fragil_benigno": acuracia(logits_b, m_f),
                 "fragil_manipulada": acuracia(logits_m, m_f),
                 "fragil_sem_marca": acuracia(logits_n, m_f),
-                "robusta": acuracia(logits_r, m_r),
+                "robusta": float("nan") if logits_r is None else acuracia(logits_r, m_r),
                 "psnr_total": psnr(x_d.detach(), x),
             }
             for k, v in valores.items():
@@ -465,6 +488,7 @@ def salvar(caminho, emb_f, ext_f, optimizer, args, ck_r, epoch, step, val, molde
         "elipse": args.elipse,
         "molde": None if molde is None else molde.tolist(),
         "robust_checkpoint": args.robust_checkpoint,
+        "sem_robusta": args.sem_robusta,
         "benign_attack_set": args.benign_attack_set,
         "manipulacoes": args.manipulacoes,
         "args": vars(args),

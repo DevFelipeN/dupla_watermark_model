@@ -42,12 +42,12 @@ def main():
     img = box(ax, 0.5, y1, 9.5, H, "Imagem RGB", "256×256", C_IMG)
     rob = box(ax, 12.5, y1, 15, H, "Marcação robusta v3", "congelada · α = 5\nimagem toda · 0,22 M parâm.", C_ROB)
     so_r = box(ax, 30, y1, 10, H, "Só robusta", "PSNR ≈ 47,7 dB", C_IMG)
-    semi = box(ax, 42.5, y1, 16, H, "Marcação semi-frágil", "mesma arquitetura da v3, treinada\nα = 3 · 0,22 M parâm.", C_SEMI)
-    msk = box(ax, 61, y1, 13, H, "× máscara do rosto", "elipse suave aplicada\nà diferença ΔY", C_OP)
+    semi = box(ax, 42.5, y1, 16, H, "Marcação semi-frágil", "mesma arquitetura da v3, treinada\nα = 5 · 0,22 M parâm.", C_SEMI)
+    msk = box(ax, 61, y1, 13, H, "× máscara do rosto", "elipse suave do rosto\naplicada à diferença ΔY", C_OP)
     sx, sy = 77.5, y1 + H / 2
     ax.add_patch(Circle((sx, sy), 1.3, fc="white", ec=EDGE, lw=1.2))
     ax.text(sx, sy, "+", ha="center", va="center", fontsize=14, weight="bold")
-    dup = box(ax, 81, y1, 18.5, H, "Imagem com as duas marcas", "robusta (imagem toda)\n+ semi-frágil (só no rosto)", C_IMG)
+    dup = box(ax, 81, y1, 18.5, H, "Imagem com as duas marcas", "robusta (imagem toda) + semi-frágil\n(só no rosto) · PSNR ≈ 46,1 dB", C_IMG)
     arrow(ax, right(img), left(rob))
     arrow(ax, right(rob), left(so_r))
     arrow(ax, right(so_r), left(semi))
@@ -59,11 +59,14 @@ def main():
     path(ax, [top(so_r), (top(so_r)[0], 65.2), (sx, 65.2), (sx, sy + 1.3)])
 
     y2 = 46
-    msg = box(ax, 0.5, y2, 15, H, "Mensagem de origem", "30 bits", C_MSG)
+    msg = box(ax, 0.5, y2, 15, H, "Mensagem de origem", "bits 1–30", C_MSG)
     path(ax, [top(msg), (top(msg)[0], 54.5), (bottom(rob)[0], 54.5), bottom(rob)])
-    xor = box(ax, 42.5, y2, 16, H, "Mensagem semi-frágil", "origem ⊕ chave secreta\n30 bits", C_MSG)
-    arrow(ax, right(msg), left(xor))
-    arrow(ax, top(xor), bottom(semi))
+    msf = box(ax, 42.5, y2, 16, H, "Mensagem semi-frágil", "bits 31–60\n(independentes da origem)", C_MSG)
+    arrow(ax, top(msf), bottom(semi))
+    ax.text((right(msg)[0] + left(msf)[0]) / 2, y2 + H / 2, "60 bits sorteados por imagem\n(a chave de quem verifica)",
+            ha="center", va="center", fontsize=8.5, color="#555555", style="italic")
+    scr = box(ax, 61, y2, 13, H, "Detector de rosto", "SCRFD: posição do rosto\n(a elipse é deslocada até ele)", C_OP, size=9)
+    arrow(ax, top(scr), bottom(msk))
 
     # =============================================================
     # (b) VERIFICAÇÃO
@@ -78,19 +81,18 @@ def main():
     path(ax, [right(sus), (jx, right(sus)[1]), (jx, left(exr)[1]), left(exr)])
     path(ax, [(jx, right(sus)[1]), (jx, left(exs)[1]), left(exs)])
 
-    org = box(ax, 82, ya, 17.5, H, "ORIGEM", "qual é a imagem original\n(sobrevive aos deepfakes)", C_OK)
+    org = box(ax, 82, ya, 17.5, H, "ORIGEM", "bits lidos × bits 1–30\n(sobrevive aos deepfakes)", C_OK)
     arrow(ax, right(exr), left(org))
     ax.text(56, right(exr)[1] + 0.8, "30 bits lidos", ha="center", fontsize=8, color="#555555")
 
-    esp = box(ax, 47, (ya + yb) / 2 + 0.3, 14, H - 0.6, "Esperada", "origem ⊕ chave secreta", C_MSG)
-    path(ax, [(38, right(exr)[1]), (38, left(esp)[1]), left(esp)])
+    esp = box(ax, 47, (ya + yb) / 2 + 0.3, 14, H - 0.6, "Esperada", "bits 31–60 inseridos\n(chave de quem verifica)", C_MSG)
 
     con = box(ax, 64, yb, 15, H, "Concordância", "% de bits iguais entre a\nsemi-frágil lida e a esperada", C_OP)
     arrow(ax, right(exs), left(con))
     ax.text(40, left(exs)[1] + 0.8, "30 bits lidos", ha="center", fontsize=8, color="#555555")
     path(ax, [right(esp), (top(con)[0], right(esp)[1]), top(con)])
 
-    dec = box(ax, 82, yb, 17.5, H, "INTEGRIDADE", "≥ 80%: autêntica\n< 80%: alterada (deepfake)", C_OK)
+    dec = box(ax, 82, yb, 17.5, H, "INTEGRIDADE", "≥ 0,75 (23 de 30 bits): autêntica\n< 0,75: alterada (deepfake)", C_OK)
     arrow(ax, right(con), left(dec))
 
     # =============================================================
@@ -100,9 +102,9 @@ def main():
             fontsize=13, weight="bold", va="center")
     yc, w, gap = 1.5, 18.6, 1.6
     itens = [
-        ("Ataque comum", "JPEG, blur, ruído, resize…\n→ deve LER (BCE)", C_SEMI),
-        ("Manipulação do rosto", "troca, regeneração, deformação\nou mistura → NÃO ler (saída ≈ 0)", C_ATK),
-        ("Só a robusta", "sem a semi-frágil\n→ NÃO ler (saída ≈ 0)", C_IMG),
+        ("Ataque comum", "JPEG 30–95, blur, resize 0,3–0,9,\ndropout, ruído… → deve LER (BCE)", C_SEMI),
+        ("Manipulação do rosto", "7 tipos (troca, regeneração, deforma-\nção…) → NÃO ler (bits no acaso)", C_ATK),
+        ("Só a robusta", "sem a semi-frágil\n→ NÃO ler (bits no acaso)", C_IMG),
         ("Extração robusta", "congelada: continua lendo\na origem (BCE)", C_ROB),
         ("Qualidade", "MSE + 0,005·LPIPS\n(dupla × só robusta)", C_OP),
     ]

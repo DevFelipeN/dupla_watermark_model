@@ -17,16 +17,17 @@ A robusta é a da versão 3 ([robust-watermark-model](https://github.com/DevFeli
 1. A imagem recebe a robusta v3.
 2. O detector de rosto **SCRFD** dá a posição do rosto (5 pontos: olhos, nariz e cantos da boca).
 3. A semi-frágil é escrita por cima, com a mesma rede de marcação da v3 (Y → DWT Haar → DCT 8×8 → CNN → máscara mid-band → IDCT → IDWT). A diferença que ela causa é multiplicada por uma **elipse suave do rosto**, **deslocada até o rosto detectado** (o tamanho da elipse é sempre o mesmo). O fundo e o cabelo só têm a robusta.
-4. A mensagem da semi-frágil não é livre: é a mensagem robusta **XOR uma chave** fixa (`marca_fragil.chave_fragil`).
+4. As mensagens vêm de **60 bits** sorteados por imagem: os 30 primeiros vão para a robusta e os 30 últimos para a semi-frágil (independentes).
 
-**Verificar** (`avaliar_marca_dupla.py`):
+**Verificar** (`avaliar_marca_dupla.py`). Quem verifica tem os 60 bits (as duas chaves):
 
-1. lê a robusta → mensagem de origem (30 bits);
-2. calcula a semi-frágil esperada = robusta lida XOR chave;
-3. lê a semi-frágil e mede a **concordância** (fração de bits iguais à esperada);
-4. concordância abaixo do limiar (padrão **0,75**) → imagem **alterada**.
+1. lê a robusta e compara com os 30 primeiros bits → **origem** (Bit Accuracy);
+2. lê a semi-frágil e mede a **concordância** com os 30 últimos bits (fração de bits iguais);
+3. concordância abaixo do limiar (padrão **0,75**) → imagem **alterada**.
 
-Como a mensagem tem 30 bits, a concordância anda em passos de 1/30: o limiar 0,75 quer dizer que a imagem só é aceita como **não alterada** se **pelo menos 23 dos 30 bits** baterem. Se a semi-frágil foi destruída (bits no acaso), a chance de 23 ou mais baterem por sorte é de **0,26%** (binomial), ou seja, um deepfake que apaga a marca é detectado em pelo menos 99,7% das vezes. Com 0,8 (24 de 30) haveria mais alarme falso; com 0,7 (21 de 30), a chance do acaso sobe para 2,1% e a detecção do LivePortrait cai de 96,5% para 88%.
+Como cada marca é comparada com os próprios bits, um bit errado da robusta não conta contra a semi-frágil. Na versão anterior, a semi-frágil esperada era a robusta lida XOR uma chave, e os erros das duas marcas se somavam (veja [60 bits × robusta XOR chave](#60-bits--robusta-xor-chave)). O protocolo antigo continua disponível com `--esquema_xor`.
+
+Como a semi-frágil tem 30 bits, a concordância anda em passos de 1/30: o limiar 0,75 quer dizer que a imagem só é aceita como **não alterada** se **pelo menos 23 dos 30 bits** baterem. Se a semi-frágil foi destruída (bits no acaso), a chance de 23 ou mais baterem por sorte é de **0,26%** (binomial), ou seja, um deepfake que apaga a marca é detectado em pelo menos 99,7% das vezes. A escolha do limiar está em [Escolha do limiar](#escolha-do-limiar).
 
 A leitura das duas marcas é feita na imagem inteira, sem detector: o SCRFD só decide onde a semi-frágil é escrita.
 
@@ -82,11 +83,13 @@ O modelo atual usa `posicao` porque as imagens são 256×256 com rostos de taman
 | Elipse da semi-frágil | fixa no centro da imagem | **deslocada até o rosto** detectado pelo SCRFD |
 | Ataques do treino da semi-frágil | só edições leves (`benigno_realista`) | edições leves **e fortes** (`benigno_forte`) |
 | Limiar | 0,8 | **0,75** (23 de 30 bits) |
+| Mensagens e verificação | semi-frágil = robusta XOR chave; esperada = robusta **lida** XOR chave | **60 bits** (30 + 30 independentes); cada marca comparada com os **próprios** bits |
 
 - **Por que tirar o SE:** com 3 canais, a camada do meio do SE tem um único neurônio, que nos modelos treinados ficou sempre negativo (zerado pelo ReLU). O SE virou 3 pesos fixos, iguais para qualquer imagem. No lugar dele, o extrator recebe a mesma ponderação da marcação (alpha × peso da sub-banda). Na robusta, isso subiu a marca exata média de 84,7% para 88,0% (veja o README da versão 3).
 - **Por que o detector de rosto:** com a elipse fixa, o método supõe que o rosto está no centro da imagem. Com a elipse posicionada pelo SCRFD, a semi-frágil é escrita onde o rosto realmente está.
 - **Por que os ataques fortes no treino:** antes, a semi-frágil só via edições leves (JPEG ≥ 50, resize ≥ 0,5, sem dropout nem salt & pepper) e dava alarme falso em boa parte das imagens com dropout (40–88%) e salt & pepper 5% (44%). Treinada também com eles, ela passou a aguentá-los **sem deixar de quebrar nos deepfakes**.
-- **Resultado** (mesmo limiar 0,75 nos dois, comparado com a semi-frágil por posição treinada só com edições leves): alarme falso médio nos 16 ataques de **15,9% → 4,0%**, detecção média dos 7 deepfakes de 47,8% → 47,4% (SimSwap, InSwapper e LivePortrait continuam em 96,5–99,5%) e AUC (separação ataque comum × deepfake) de **0,68 → 0,74**. O PSNR não mudou (46,1 dB).
+- **Resultado** (mesmo limiar 0,75 e mesmo protocolo XOR nos dois, comparado com a semi-frágil por posição treinada só com edições leves): alarme falso médio nos 16 ataques de **15,9% → 4,0%**, detecção média dos 7 deepfakes de 47,8% → 47,4% (SimSwap, InSwapper e LivePortrait continuam em 96,5–99,5%) e AUC (separação ataque comum × deepfake) de **0,68 → 0,74**. O PSNR não mudou (46,1 dB).
+- **Por que 60 bits:** com a semi-frágil esperada calculada a partir da robusta lida, cada bit errado da robusta virava um bit "errado" da semi-frágil. No JPEG 30, a robusta erra 2 bits ou mais em 39% das imagens, e quase metade dos alarmes falsos vinha daí. Com cada marca comparada com os próprios bits, o alarme falso médio caiu de **4,0% para 2,9%** (CelebA-HQ) e de 6,7% para 5,4% (LFW), sem perder detecção.
 
 ## Modelo atual
 
@@ -96,8 +99,8 @@ O modelo atual usa `posicao` porque as imagens são 256×256 com rostos de taman
 | Semi-frágil | `output/checkpoints/semifragil.pth` (12 MB, a última época do treino, a 20, que também foi a de melhor nota) |
 | Elipse | `posicao` (deslocada até o rosto pelo SCRFD, tamanho fixo) |
 | Ataques do treino | `benigno_forte` (leves + JPEG 30, resize 0,3, dropout até 20% e salt & pepper até 5%) |
-| Limiar | 0,75 (pelo menos 23 de 30 bits iguais à mensagem esperada) |
-| Resolução / marcas | 256×256 / 30 bits cada |
+| Limiar | 0,75 (pelo menos 23 dos 30 bits da semi-frágil iguais aos inseridos) |
+| Resolução / marcas | 256×256 / 60 bits por imagem: 30 da robusta + 30 da semi-frágil |
 | Alpha | 5 nas duas (salvo em cada checkpoint) |
 | Treino da semi-frágil | 20 épocas a partir dos pesos da robusta, batch 16, LR em cosseno 5e-5 → 1e-6, sem deslocar as imagens (≈2h20 numa RTX 3090) |
 | Dataset | CelebA-HQ 256×256: 28.000 imagens de treino e 2.000 de validação |
@@ -150,13 +153,15 @@ python avaliar_marca_dupla.py --num_images 2000 --sem_deepfakes --output results
 - `--num_images N`: usa N imagens (metade de cada gênero; padrão 200).
 - `--limiar`: concordância abaixo da qual a imagem é considerada alterada (padrão 0,75, ou seja, pelo menos 23 de 30 bits).
 - `--fragil`, `--robusta`: outros checkpoints (padrão: os do modelo atual).
+- `--esquema_xor`: protocolo antigo (semi-frágil esperada = robusta lida XOR chave), só para reproduzir os resultados anteriores. O padrão são 60 bits, cada marca comparada com os próprios bits.
+- `--celeba_val_dir`, `--pontos`: outra pasta de imagens e os pontos do rosto dela. Uma pasta sem as subpastas `female/` e `male/` (como o LFW) usa as N primeiras imagens em ordem alfabética.
 - Use um `--output` diferente a cada execução: a pasta é sobrescrita.
 
 Saídas em `--output`:
 
 - `media_per_attack.csv`: a mesma tabela do `evaluate.py` (robusta: BER, Bit Accuracy, Accuracy; PSNR, SSIM, LPIPS e DISTS entre a original e a atacada) e mais três colunas da semi-frágil:
   - `Semi-frágil Acc (%)`: fração de bits certos da semi-frágil;
-  - `Concordância (%)`: semi-frágil lida × esperada (robusta lida XOR chave);
+  - `Concordância (%)`: semi-frágil lida × esperada. Com 60 bits é igual à `Semi-frágil Acc`; com `--esquema_xor`, a esperada é a robusta lida XOR chave;
   - `Alterada (%)`: imagens com concordância abaixo do limiar (falso positivo nos ataques comuns, detecção nos deepfakes).
 
   A última linha (`sem_semifragil`) é um controle: a imagem só com a robusta, em que a semi-frágil deve dar ≈50%.
@@ -256,68 +261,136 @@ Opções principais:
 
 ## Resultados do modelo atual
 
-`avaliar_marca_dupla.py`, alpha 5 nas duas marcas, limiar 0,75, seed 42.
+`avaliar_marca_dupla.py` com 60 bits (cada marca comparada com os próprios bits), alpha 5 nas duas marcas, limiar 0,75, seed 42. Pastas: `results/marca_dupla_60bits_2000`, `results/marca_dupla_60bits_deepfakes_200` e `results/lfw_2000_marca_dupla_60bits`.
 
 ### Qualidade (2.000 imagens de validação)
 
 | | PSNR | SSIM | LPIPS | DISTS |
 |---|---|---|---|---|
 | Original × só robusta | 47,72 dB | 0,992 | 0,0034 | 0,029 |
-| Original × robusta + semi-frágil | 46,10 dB | 0,988 | 0,0057 | 0,035 |
+| Original × robusta + semi-frágil | 46,09 dB | 0,988 | 0,0058 | 0,035 |
 
 A semi-frágil custa ≈1,6 dB de PSNR, concentrados no rosto. A linha "só robusta" vem da avaliação da versão 3 (mesmas 2.000 imagens).
 
 ### Ataques comuns (2.000 imagens)
 
-"Robusta" é a Bit Accuracy da marca de origem; "Semi-frágil" é a Bit Accuracy da semi-frágil (bits lidos × bits inseridos); "Concordância" é a semi-frágil lida × esperada (robusta lida XOR chave), que é o que a verificação usa; "Alterada" é a fração de imagens que a verificação marcaria como alteradas (aqui, **falso positivo**).
+"Robusta" é a Bit Accuracy da marca de origem (lida × 30 primeiros bits); "Concordância" é a semi-frágil lida × os 30 últimos bits, que é o que a verificação usa; "Alterada" é a fração de imagens que a verificação marcaria como alteradas (aqui, **falso positivo**).
 
-| Ataque | Parâmetro | Robusta | Semi-frágil | Concordância | Alterada |
-|---|---|---|---|---|---|
-| Nenhum | – | 100% | 99,91% | 99,91% | 0,05% |
-| JPEG | Q=75 | 99,97% | 98,46% | 98,43% | 0,05% |
-| JPEG | Q=50 | 99,54% | 94,24% | 93,85% | 0,25% |
-| JPEG | Q=30 | 95,52% | 82,79% | 79,83% | 25,75% |
-| Blur | σ=2 | 99,89% | 97,21% | 97,11% | 0,25% |
-| Median | 3×3 | 99,88% | 97,04% | 96,94% | 0,2% |
-| Median | 5×5 | 99,43% | 88,54% | 88,15% | 6,0% |
-| Ruído | σ=0,02 | 100% | 99,76% | 99,76% | 0% |
-| Ruído | σ=0,05 | 99,81% | 95,33% | 95,18% | 0% |
-| Salt & pepper | 1% | 99,98% | 99,60% | 99,58% | 0% |
-| Salt & pepper | 5% | 99,43% | 94,96% | 94,45% | 0,05% |
-| Dropout | 5% | 99,91% | 97,65% | 97,57% | 0% |
-| Dropout | 10% | 99,62% | 94,44% | 94,11% | 0,05% |
-| Dropout | 20% | 98,21% | 85,93% | 84,68% | 10,55% |
-| Resize | 0,5 | 99,72% | 92,78% | 92,56% | 1,6% |
-| Resize | 0,3 | 98,17% | 83,55% | 82,35% | 19,25% |
-| Controle: só a robusta | – | 100% | 49,20% | 49,20% | 99,9% |
+| Ataque | Parâmetro | Robusta | Concordância | Alterada |
+|---|---|---|---|---|
+| Nenhum | – | 100% | 99,91% | 0% |
+| JPEG | Q=75 | 99,97% | 98,41% | 0% |
+| JPEG | Q=50 | 99,54% | 94,02% | 0,45% |
+| JPEG | Q=30 | 95,50% | 82,55% | 16,0% |
+| Blur | σ=2 | 99,87% | 97,27% | 0,20% |
+| Median | 3×3 | 99,88% | 96,92% | 0,20% |
+| Median | 5×5 | 99,46% | 87,94% | 6,4% |
+| Ruído | σ=0,02 | 100% | 99,77% | 0% |
+| Ruído | σ=0,05 | 99,79% | 95,26% | 0% |
+| Salt & pepper | 1% | 99,99% | 99,61% | 0% |
+| Salt & pepper | 5% | 99,46% | 94,82% | 0,10% |
+| Dropout | 5% | 99,92% | 97,76% | 0% |
+| Dropout | 10% | 99,63% | 94,42% | 0,25% |
+| Dropout | 20% | 98,28% | 86,35% | 6,0% |
+| Resize | 0,5 | 99,69% | 92,54% | 1,7% |
+| Resize | 0,3 | 98,17% | 83,29% | 15,7% |
+| Controle: só a robusta | – | 100% | 50,32% | 99,6% |
 
 - A robusta continua acima de 95% de Bit Accuracy em todos os ataques, com a semi-frágil por cima.
-- Em 13 dos 16 ataques, inclusive salt & pepper 5% e dropout até 10%, a semi-frágil quase nunca acusa alteração (≤1,6%, e 6% no median 5×5). Média do alarme falso nos 16 ataques: **4,0%**.
-- Sobram três ataques fortes: JPEG 30 (25,8%), resize 0,3 (19,3%) e dropout 20% (10,6%). Eles apagam boa parte dos detalhes finos do rosto, onde a semi-frágil fica (veja [Limitações](#limitações)).
+- Em 12 dos 16 ataques, inclusive salt & pepper 5% e dropout até 10%, a semi-frágil quase nunca acusa alteração (≤1,7%). Média do alarme falso nos 16 ataques: **2,9%**.
+- Sobram quatro ataques fortes: JPEG 30 (16,0%), resize 0,3 (15,7%), median 5×5 (6,4%) e dropout 20% (6,0%). Eles apagam boa parte dos detalhes finos do rosto, onde a semi-frágil fica (veja [Limitações](#limitações)).
 - No controle, sem a semi-frágil, a concordância fica em ≈50% (acaso) e a imagem é acusada como alterada: o extrator da semi-frágil não lê a robusta.
 
 ### Deepfakes (200 imagens, 100 femininas e 100 masculinas)
 
 "Alterada" aqui é a **taxa de detecção**.
 
-| Deepfake | Robusta (origem) | Semi-frágil | Concordância | Alterada |
-|---|---|---|---|---|
-| SimSwap | 99,95% | 49,07% | 49,12% | 99,5% |
-| InSwapper | 99,65% | 51,95% | 51,90% | 98,5% |
-| LivePortrait | 85,32% | 52,40% | 53,48% | 96,5% |
-| DiffAE (Young) | 99,95% | 87,60% | 87,58% | 23,5% |
-| BlendFace | 100% | 91,17% | 91,17% | 13,5% |
-| HiSD (óculos) | 99,45% | 92,55% | 92,17% | 0% |
-| StarGAN (Male) | 99,87% | 94,77% | 94,67% | 0% |
+| Deepfake | Robusta (origem) | Concordância | Alterada |
+|---|---|---|---|
+| SimSwap | 99,85% | 48,40% | 99,5% |
+| InSwapper | 99,72% | 51,45% | 99,0% |
+| LivePortrait | 84,98% | 51,88% | 97,0% |
+| DiffAE (Young) | 99,97% | 87,43% | 23,0% |
+| BlendFace | 100% | 89,97% | 14,5% |
+| HiSD (óculos) | 99,25% | 91,47% | 1,0% |
+| StarGAN (Male) | 99,68% | 94,95% | 0% |
 
-- **Troca de rosto completa** (SimSwap, InSwapper) e **reencenação** (LivePortrait) são detectadas em quase todas as imagens, e a robusta continua dizendo a origem.
+- **Troca de rosto completa** (SimSwap, InSwapper) e **reencenação** (LivePortrait) são detectadas em quase todas as imagens (**98,5%** em média), e a robusta continua dizendo a origem.
 - **DiffAE** e **BlendFace** são detectados em parte.
 - **Edições de atributo** (HiSD, StarGAN) preservam a maior parte da textura do rosto e não quebram a semi-frágil.
-- Média de detecção: 47,4%. AUC (concordância, deepfake × ataque comum): 0,74.
+- Média de detecção dos 7: 47,7%. AUC (concordância, deepfake × ataque comum): 0,75 com os 7 e **0,996** só com os três detectáveis.
+
+### LFW (2.000 imagens)
+
+As 2.000 primeiras imagens do LFW-funneled em ordem alfabética (`datasets_avaliacao/lfw_2000`, 250×250, redimensionadas para 256×256), com os pontos do rosto em `pontos_scrfd/lfw_2000.npz` (SCRFD achou rosto nas 2.000). Fotos de outra fonte, já comprimidas em JPEG e com rosto e fundo diferentes do CelebA-HQ, sem nenhum treino nelas.
+
+```bash
+python avaliar_marca_dupla.py --celeba_val_dir ../../datasets_avaliacao/lfw_2000 --pontos pontos_scrfd/lfw_2000.npz \
+    --num_images 2000 --sem_deepfakes --output results/lfw_2000_marca_dupla_60bits
+```
+
+| | PSNR | SSIM | LPIPS | DISTS |
+|---|---|---|---|---|
+| Original × robusta + semi-frágil | 46,17 dB | 0,986 | 0,0111 | 0,047 |
+
+| Ataque | Parâmetro | Robusta | Concordância | Alterada |
+|---|---|---|---|---|
+| Nenhum | – | 100% | 99,41% | 0,95% |
+| JPEG | Q=75 | 99,98% | 97,38% | 1,1% |
+| JPEG | Q=50 | 99,34% | 91,45% | 1,9% |
+| JPEG | Q=30 | 94,08% | 78,60% | 31,7% |
+| Blur | σ=2 | 99,89% | 95,88% | 1,3% |
+| Median | 3×3 | 99,94% | 96,59% | 1,2% |
+| Median | 5×5 | 99,57% | 86,94% | 8,5% |
+| Ruído | σ=0,02 | 100% | 99,33% | 0,70% |
+| Ruído | σ=0,05 | 99,82% | 94,59% | 1,2% |
+| Salt & pepper | 1% | 100% | 99,20% | 0,50% |
+| Salt & pepper | 5% | 99,39% | 94,25% | 1,2% |
+| Dropout | 5% | 99,96% | 98,06% | 0,60% |
+| Dropout | 10% | 99,79% | 95,30% | 1,1% |
+| Dropout | 20% | 98,95% | 87,53% | 5,9% |
+| Resize | 0,5 | 99,67% | 89,04% | 5,9% |
+| Resize | 0,3 | 98,83% | 81,43% | 22,1% |
+| Controle: só a robusta | – | 100% | 49,55% | 100% |
+
+- A robusta se mantém (≥94% em todos os ataques). Alarme falso médio da semi-frágil: **5,4%** (2,9% no CelebA-HQ).
+- O JPEG 30 pesa mais (31,7%): as fotos do LFW já vêm comprimidas, e a segunda compressão forte apaga mais a semi-frágil.
+
+### Escolha do limiar
+
+Gráficos de `analise_limiar.py` (PNG e PDF em `my_tests/analise_limiar/`). Detecção só dos três deepfakes que a marca detecta (SimSwap, InSwapper, LivePortrait); alarme falso = média dos 16 ataques comuns.
+
+| Limiar | Bits exigidos | Alarme falso CelebA-HQ / LFW | 3 deepfakes detectados | Marca destruída aceita por acaso |
+|---|---|---|---|---|
+| 0,70 | 21 de 30 | 0,7% / 2,1% | 95,0% (LivePortrait 89,0%) | 2,1% |
+| **0,75** | 23 de 30 | 2,9% / 5,4% | **98,5%** | 0,26% |
+| 0,80 | 24 de 30 | 5,1% / 8,0% | 98,8% | 0,07% |
+
+0,75 é o equilíbrio: de 0,70 para 0,75 a detecção sobe 3,5 pontos (o LivePortrait de 89% para 97%) e a chance do acaso cai de 2,1% para 0,26%; de 0,75 para 0,80 a detecção quase não muda e o alarme falso sobe ≈2,5 pontos nas duas bases.
+
+![Limiar × detecção e alarme falso](my_tests/analise_limiar/1_limiar_taxas.png)
+
+![Distribuição da concordância](my_tests/analise_limiar/2_distribuicao.png)
+
+Os falsos positivos vêm quase todos de quatro ataques (JPEG 30, resize 0,3, median 5×5 e dropout 20%), que crescem rápido com o limiar (`my_tests/analise_limiar/4_mapa_ataques.png`). A curva ROC (`3_roc.png`) dá AUC 0,996 para a dupla e 0,981 para a semi-frágil sozinha.
+
+### 60 bits × robusta XOR chave
+
+Mesmo modelo, mesmas imagens; muda só como a semi-frágil esperada é obtida. Limiar 0,75.
+
+| | Robusta XOR chave (antigo) | 60 bits (atual) |
+|---|---|---|
+| Alarme falso, CelebA-HQ / LFW | 4,0% / 6,7% | **2,9% / 5,4%** |
+| JPEG 30, CelebA-HQ / LFW | 25,8% / 46,7% | **16,0% / 31,7%** |
+| Dropout 20% (CelebA-HQ) | 10,6% | 6,0% |
+| Três deepfakes detectáveis | 98,2% | 98,5% |
+| PSNR | 46,1 dB | 46,1 dB |
+
+No esquema antigo, um bit errado da robusta trocava o bit esperado da semi-frágil, e os erros das duas marcas se somavam. O ganho aparece nos ataques em que a robusta também erra (JPEG 30, dropout 20%, resize 0,3).
 
 ### Rosto fora do centro (`comparar_deslocado.py`, 500 imagens)
 
-% de imagens acusadas de alteradas, limiar 0,75. Nos ataques comuns, quanto **menor**, melhor (alarme falso); nas manipulações de treino, quanto **maior**, melhor (detecção). "Deslocado" = o rosto até ±40 px fora do lugar, com o mesmo tamanho.
+% de imagens acusadas de alteradas, limiar 0,75, ainda com o protocolo antigo (robusta XOR chave; o `comparar_deslocado.py` não foi atualizado para 60 bits). Nos ataques comuns, quanto **menor**, melhor (alarme falso); nas manipulações de treino, quanto **maior**, melhor (detecção). "Deslocado" = o rosto até ±40 px fora do lugar, com o mesmo tamanho.
 
 | | Original | Deslocado ±40 px |
 |---|---|---|
@@ -379,7 +452,7 @@ A semi-frágil custa ≈1,6 dB de PSNR, concentrados no rosto. A linha "só robu
 
 ### Limitações
 
-- **Fronteira benigno × malicioso:** mesmo treinada com eles, JPEG 30 (25,8% de alarme falso), resize 0,3 (19,3%) e dropout 20% (10,6%) ainda derrubam a semi-frágil em parte das imagens. São os ataques que mais apagam os detalhes finos do rosto, o mesmo que as manipulações fazem.
+- **Fronteira benigno × malicioso:** mesmo treinada com eles, JPEG 30 (16,0% de alarme falso; 31,7% no LFW), resize 0,3 (15,7%) e dropout 20% (6,0%) ainda derrubam a semi-frágil em parte das imagens. São os ataques que mais apagam os detalhes finos do rosto, o mesmo que as manipulações fazem.
 - **Edição de atributos** (HiSD, StarGAN) é pouco detectada, e DiffAE, BlendFace e `edita_regiao` só em parte.
 - **Pontos do rosto calculados antes:** a avaliação e o treino usam os pontos do SCRFD salvos em `pontos_scrfd/`. Uma imagem sem pontos salvos recebe a posição média (a mesma da elipse fixa). Em uso real, o detector precisa rodar na hora, em cada imagem nova.
 - **Tamanho do rosto:** a elipse só é deslocada, não muda de tamanho. Rostos muito menores ou maiores que os do CelebA-HQ ficam fora do escopo.
@@ -393,10 +466,11 @@ A semi-frágil custa ≈1,6 dB de PSNR, concentrados no rosto. A linha "só robu
 | `marca_fragil.py` | elipse do rosto, inserção da semi-frágil, manipulações de treino e chave |
 | `pontos_rosto.py` | elipse posicionada pelos pontos do rosto e aumento geométrico do treino |
 | `preparar_pontos_scrfd.py` | detecta os 5 pontos do rosto (SCRFD-10G) de cada imagem e salva em `pontos_scrfd/` |
-| `pontos_scrfd/` | pontos do SCRFD do CelebA-HQ (`train.npz`, `val.npz`) |
+| `pontos_scrfd/` | pontos do SCRFD do CelebA-HQ (`train.npz`, `val.npz`) e do LFW (`lfw_2000.npz`) |
 | `train_fragil.py` | treino da semi-frágil com a robusta congelada |
 | `avaliar_marca_dupla.py` | avaliação da marca dupla (origem + detecção) com 16 ataques e, opcionalmente, 7 deepfakes |
 | `comparar_deslocado.py` | avaliação com o rosto fora do centro (deslocado, reduzido e girado) |
+| `analise_limiar.py` | gráficos da escolha do limiar (`my_tests/analise_limiar/`) |
 | `analise_fourier.py` | espectro de Fourier das marcas e ataque de remoção espectral |
 | `attacks.py` | ataques da versão 3 + os conjuntos da semi-frágil (`benigno`, `benigno_realista` e `benigno_forte`) |
 | `watermark_embedding.py`, `watermark_extraction.py` | redes de marcação e extração (as mesmas da versão 3: sem SE, com a escala fixa da entrada) |
